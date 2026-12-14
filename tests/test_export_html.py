@@ -236,9 +236,17 @@ def test_weekly_exports_top_5000_movies(monkeypatch) -> None:
     monkeypatch.setattr(cli, "ensure_db", lambda path: None)
     monkeypatch.setattr(cli, "_refresh_similar_users", lambda *args, **kwargs: (0, 0))
     monkeypatch.setattr(cli, "_refresh_similarity_pool", lambda *args, **kwargs: [])
-    monkeypatch.setattr(cli, "_update_top_availability", lambda *args, **kwargs: (0, 0))
+    monkeypatch.setattr(cli, "_base_recommendations", lambda *args, **kwargs: [])
+    monkeypatch.setattr(cli, "_weekly_genre_affinity", lambda *args, **kwargs: {})
+    monkeypatch.setattr(
+        cli,
+        "_update_top_availability",
+        lambda *args, **kwargs: cli.AvailabilityUpdate(
+            updated=0, skipped_without_slug=0, cached=0
+        ),
+    )
 
-    def _fake_export_html(username, limit, out, similar_user_limit=100):
+    def _fake_export_html(username, limit, out, **kwargs):
         called["limit"] = limit
 
     monkeypatch.setattr(cli, "_export_html", _fake_export_html)

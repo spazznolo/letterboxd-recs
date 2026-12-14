@@ -43,24 +43,24 @@ def ingest_user(
     include_films: bool = True,
     include_likes: bool = True,
     include_watchlist: bool = True,
+    reuse_profile: bool = False,
 ) -> IngestResult:
     ensure_db(cfg.database_path)
     cache_dir = Path(cfg.app.cache_dir) / "letterboxd" / username
     client = LetterboxdClient(cfg.app.user_agent, cfg.scrape, cache_dir)
 
-    profile_url = _user_url(username)
-    profile_html = _fetch_page(
-        client,
-        profile_url,
-        cache_key=f"profile_{username}",
-        refresh=refresh,
-    )
-    if is_challenge_page(profile_html):
-        raise RuntimeError("Blocked by Cloudflare challenge on profile page.")
-    profile = parse_profile(username, profile_html)
-
     with repo.connect(cfg.database_path) as conn:
-        user_id = repo.upsert_user(conn, profile)
+        user_id = repo.select_user_id(conn, username) if reuse_profile else None
+        if user_id is None:
+            profile_html = _fetch_page(
+                client,
+                _user_url(username),
+                cache_key=f"profile_{username}",
+                refresh=refresh,
+            )
+            if is_challenge_page(profile_html):
+                raise RuntimeError("Blocked by Cloudflare challenge on profile page.")
+            user_id = repo.upsert_user(conn, parse_profile(username, profile_html))
         items = []
 
         if include_diary:
@@ -81,6 +81,21 @@ def ingest_user(
         likes=sum(1 for i in merged.values() if i.liked),
         watchlist=sum(1 for i in merged.values() if i.watchlist),
     )
+
+
+def recent_rated_films(username: str, cfg: Config, limit: int) -> list[FilmItem]:
+    """Return ratings from the cached first page in date-added order."""
+    cache_dir = Path(cfg.app.cache_dir) / "letterboxd" / username
+    client = LetterboxdClient(cfg.app.user_agent, cfg.scrape, cache_dir)
+    url = _user_url(username, "films/by/date/")
+    entry = client.cache.entry(f"{client.cache_key(url)}.html")
+    if not entry.is_fresh(cfg.scrape.cache_ttl_days):
+        return []
+    html = entry.read_text()
+    if is_challenge_page(html):
+        return []
+    ratings = [item for item in parse_films_list(html) if item.rating is not None]
+    return ratings[:limit]
 
 
 def _collect_diary(username: str, client: LetterboxdClient, refresh: bool) -> list:
@@ -167,7 +182,8 @@ def _fetch_page(
 ) -> str:
     if client.scrape.use_browser:
         html = browser_fetch(url, user_agent=client.session.headers.get("User-Agent", "")).content
-        client.write_cache(cache_key, html)
+        if not is_challenge_page(html):
+            client.write_cache(cache_key, html)
         return html
 
     try:

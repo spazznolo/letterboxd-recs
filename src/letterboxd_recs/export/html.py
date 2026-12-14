@@ -21,6 +21,7 @@ class ExportFilm:
     current_rank: int | None = None
     previous_rank: int | None = None
     rank_change: int | None = None
+    weekly_pick: bool = False
 
 
 def render_recs_html(
@@ -422,6 +423,9 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
           sorted.forEach((film, idx) => {
             const row = document.createElement("div");
             row.className = "row";
+            if (film.weekly_pick) {
+              row.title = "Weekly pick. Social score and ratings by genre select the rotating picks.";
+            }
             const genres = (film.genres || []).join(", ") || "Unknown";
             const availability = film.stream ? "stream" : "rent";
             const rawScore = Number.isFinite(Number(film.score_scaled))

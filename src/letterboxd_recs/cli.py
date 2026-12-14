@@ -1,4 +1,10 @@
+from datetime import datetime
 from pathlib import Path
+from shutil import copyfile
+from statistics import mean
+from time import perf_counter
+from typing import NamedTuple
+from zoneinfo import ZoneInfo
 
 import math
 import random
@@ -22,14 +28,35 @@ from letterboxd_recs.export.html import (
     render_recs_html,
 )
 from letterboxd_recs.ingest.letterboxd.browser import fetch_html as browser_fetch
-from letterboxd_recs.ingest.letterboxd.ingest import ingest_user
-from letterboxd_recs.ingest.letterboxd.social import parse_following_entries
+from letterboxd_recs.ingest.letterboxd.ingest import ingest_user, recent_rated_films
+from letterboxd_recs.ingest.letterboxd.parse import is_challenge_page
+from letterboxd_recs.ingest.letterboxd.social import (
+    FolloweeSummary,
+    parse_following_entries,
+)
 from letterboxd_recs.graph.ingest import ingest_follow_graph
-from letterboxd_recs.models.social_simple import compute_social_scores, compute_similarity_scores
+from letterboxd_recs.models.social_simple import (
+    SocialScore,
+    compute_social_scores,
+    compute_similarity_scores,
+)
 from letterboxd_recs.util.retry import retry
 
 app = typer.Typer(add_completion=False)
 console = Console()
+WEEKLY_AVAILABILITY_TTL_DAYS = 8
+WEEKLY_RECENT_RATING_LIMIT = 24
+WEEKLY_FIXED_PICKS = 7
+WEEKLY_ROTATING_PICKS = 3
+WEEKLY_CANDIDATE_LIMIT = 16
+WEEKLY_GENRE_PRIOR_COUNT = 4
+WEEKLY_GENRE_WEIGHT = 0.15
+
+
+class AvailabilityUpdate(NamedTuple):
+    updated: int
+    skipped_without_slug: int
+    cached: int
 
 
 def _sort_results(results, sort: str):
@@ -58,7 +85,9 @@ def _base_recommendations(
     return _sort_results(results, sort)
 
 
-def _refresh_usernames(cfg, usernames: list[str]) -> tuple[int, int]:
+def _refresh_usernames(
+    cfg, usernames: list[str], *, reuse_profiles: bool = False
+) -> tuple[int, int]:
     ok = 0
     failed = 0
     for username in usernames:
@@ -71,6 +100,7 @@ def _refresh_usernames(cfg, usernames: list[str]) -> tuple[int, int]:
                 include_films=True,
                 include_likes=False,
                 include_watchlist=True,
+                reuse_profile=reuse_profiles,
             )
             ok += 1
         except Exception as exc:  # noqa: BLE001
@@ -89,6 +119,8 @@ def _refresh_similar_users(
     cfg,
     username: str,
     similar_user_limit: int,
+    *,
+    reuse_profiles: bool = False,
 ) -> tuple[int, int]:
     scores = compute_similarity_scores(
         cfg.database_path,
@@ -96,8 +128,61 @@ def _refresh_similar_users(
         similarity=cfg.social_similarity,
         normalize_top=False,
     )
-    usernames = [username] + [entry.username for entry in scores[:similar_user_limit]]
-    return _refresh_usernames(cfg, usernames)
+    usernames = [entry.username for entry in scores[:similar_user_limit]]
+    root_ok, root_failed = _refresh_usernames(cfg, [username])
+    peer_ok, peer_failed = _refresh_usernames(
+        cfg, usernames, reuse_profiles=reuse_profiles
+    )
+    return root_ok + peer_ok, root_failed + peer_failed
+
+
+def _weekly_genre_affinity(cfg, username: str) -> dict[str, float]:
+    recent = recent_rated_films(username, cfg, WEEKLY_RECENT_RATING_LIMIT)
+    with repo.connect(cfg.database_path) as conn:
+        rows = repo.select_rated_film_genres(
+            conn, username, [item.slug for item in recent]
+        )
+    if not rows:
+        return {}
+
+    recent_mean = mean(row["rating"] for row in rows)
+    deviations: dict[str, list[float]] = {}
+    for row in rows:
+        if row["genres"]:
+            for genre in row["genres"].split(","):
+                deviations.setdefault(genre.strip(), []).append(
+                    row["rating"] - recent_mean
+                )
+    return {
+        genre: sum(values) / (len(values) + WEEKLY_GENRE_PRIOR_COUNT)
+        for genre, values in deviations.items()
+    }
+
+
+def _rotate_weekly_picks(
+    ranked: list[SocialScore], genre_affinity: dict[str, float], week: int
+) -> list[SocialScore]:
+    """Alternate three picks below the seven highest social scores."""
+    if len(ranked) < WEEKLY_CANDIDATE_LIMIT:
+        return ranked
+
+    def adjusted_score(item: SocialScore) -> float:
+        genres = item.genres.split(",") if item.genres else []
+        affinity = (
+            mean(genre_affinity.get(genre.strip(), 0.0) for genre in genres)
+            if genres
+            else 0.0
+        )
+        return item.score + abs(item.score) * WEEKLY_GENRE_WEIGHT * affinity
+
+    candidates = ranked[WEEKLY_FIXED_PICKS:WEEKLY_CANDIDATE_LIMIT]
+    candidates = sorted(candidates, key=adjusted_score, reverse=True)
+    rotating = candidates[week % 2 :: 2][:WEEKLY_ROTATING_PICKS]
+    picked = {item.film_id for item in rotating}
+    remaining = [
+        item for item in ranked[WEEKLY_FIXED_PICKS:] if item.film_id not in picked
+    ]
+    return ranked[:WEEKLY_FIXED_PICKS] + rotating + remaining
 
 
 def _update_top_availability(
@@ -105,33 +190,45 @@ def _update_top_availability(
     username: str,
     top_n: int = 100,
     similar_user_limit: int | None = 100,
-) -> tuple[int, int]:
-    ranked = _base_recommendations(
-        cfg,
-        username,
-        sort="desc",
-        similar_user_limit=similar_user_limit,
-    )
+    *,
+    ranked: list[SocialScore] | None = None,
+    ttl_days: int | None = None,
+) -> AvailabilityUpdate:
+    if ranked is None:
+        ranked = _base_recommendations(cfg, username, "desc", similar_user_limit)
     top = ranked[:top_n]
     if not top:
-        return 0, 0
+        return AvailabilityUpdate(updated=0, skipped_without_slug=0, cached=0)
     with repo.connect(cfg.database_path) as conn:
         slugs = repo.select_film_slugs(conn, [r.film_id for r in top])
+        fresh = set()
+        if ttl_days is not None:
+            fresh = repo.select_fresh_availability(conn, cfg.app.region, ttl_days)
         updated = 0
         skipped = 0
+        cached = 0
         for item in top:
             slug = slugs.get(item.film_id)
             if not slug:
                 skipped += 1
                 continue
+            if item.film_id in fresh:
+                cached += 1
+                continue
             url = f"https://letterboxd.com/film/{slug}/"
             html = browser_fetch(url, user_agent=cfg.app.user_agent).content
+            if is_challenge_page(html):
+                console.print(f"[yellow]Availability blocked for {slug}[/yellow]")
+                continue
             source_flags: dict[str, bool] = {}
             base_flags, has_stream = parse_availability_sources(html)
             source_flags.update(base_flags)
             csi_url = extract_availability_csi_url(html)
             if csi_url:
                 csi_html = browser_fetch(csi_url, user_agent=cfg.app.user_agent).content
+                if is_challenge_page(csi_html):
+                    console.print(f"[yellow]Availability blocked for {slug}[/yellow]")
+                    continue
                 csi_flags, csi_has_stream = parse_availability_sources(csi_html)
                 has_stream = has_stream or csi_has_stream
                 for key, val in csi_flags.items():
@@ -145,7 +242,7 @@ def _update_top_availability(
             )
             updated += 1
         conn.commit()
-    return updated, skipped
+    return AvailabilityUpdate(updated=updated, skipped_without_slug=skipped, cached=cached)
 
 
 def _scaled_scores(results):
@@ -310,14 +407,15 @@ def update_availability(
     """Scrape where-to-watch providers for the top-N recommended films."""
     cfg = load_config()
     ensure_db(cfg.database_path)
-    updated, skipped = _update_top_availability(
+    availability = _update_top_availability(
         cfg,
         username=username,
         top_n=top_n,
         similar_user_limit=similar_users,
     )
     console.print(
-        f"Availability update complete: updated={updated} skipped_without_slug={skipped}"
+        f"Availability update complete: updated={availability.updated} "
+        f"skipped_without_slug={availability.skipped_without_slug}"
     )
 
 
@@ -328,15 +426,21 @@ def weekly(
     new_users: int = 20,
     similar_users: int = 100,
     out: str = "docs/index.html",
+    mirror_out: str | None = None,
+    full_refresh: bool = False,
 ) -> None:
-    """Weekly pipeline: refresh similar users, discover users, update availability."""
+    """Refresh and export the weekly feed. Use --full-refresh to refetch cached data."""
     cfg = load_config()
     ensure_db(cfg.database_path)
-    ok, failed = _refresh_similar_users(cfg, username, similar_users)
+    started = perf_counter()
+    ok, failed = _refresh_similar_users(
+        cfg, username, similar_users, reuse_profiles=not full_refresh
+    )
     console.print(
         f"Refresh active similar users complete: ok={ok} failed={failed} "
-        f"(limit={similar_users})"
+        f"(limit={similar_users}, elapsed={perf_counter() - started:.1f}s)"
     )
+    started = perf_counter()
     added_users = _refresh_similarity_pool(
         cfg,
         username,
@@ -347,21 +451,42 @@ def weekly(
         console.print(f"Similarity pool: added={len(added_users)} -> {', '.join(added_users)}")
     else:
         console.print("Similarity pool: added=0")
-    updated, skipped = _update_top_availability(
+    console.print(f"Discovery elapsed: {perf_counter() - started:.1f}s")
+
+    started = perf_counter()
+    base_ranked = _base_recommendations(cfg, username, "desc", similar_users)
+    affinity = _weekly_genre_affinity(cfg, username)
+    week = datetime.now(ZoneInfo("America/Vancouver")).date().toordinal() // 7
+    ranked = _rotate_weekly_picks(base_ranked, affinity, week)
+    console.print(f"Ranking elapsed: {perf_counter() - started:.1f}s")
+
+    started = perf_counter()
+    availability = _update_top_availability(
         cfg,
         username=username,
         top_n=top_n,
-        similar_user_limit=similar_users,
+        ranked=ranked,
+        ttl_days=None if full_refresh else WEEKLY_AVAILABILITY_TTL_DAYS,
     )
     console.print(
-        f"Availability update complete: updated={updated} skipped_without_slug={skipped}"
+        f"Availability update complete: updated={availability.updated} cached={availability.cached} "
+        f"skipped_without_slug={availability.skipped_without_slug} "
+        f"elapsed={perf_counter() - started:.1f}s"
     )
+    started = perf_counter()
     _export_html(
         username=username,
         limit=5000,
         out=out,
         similar_user_limit=similar_users,
+        ranked=ranked,
+        weekly_picks=len(base_ranked) >= WEEKLY_CANDIDATE_LIMIT,
     )
+    if ranked and mirror_out is not None:
+        mirror_path = Path(mirror_out)
+        mirror_path.parent.mkdir(parents=True, exist_ok=True)
+        copyfile(out, mirror_path)
+    console.print(f"Export elapsed: {perf_counter() - started:.1f}s")
 
 
 @app.command()
@@ -550,15 +675,15 @@ def _export_html(
     limit: int,
     out: str,
     similar_user_limit: int | None = 100,
+    *,
+    ranked: list[SocialScore] | None = None,
+    weekly_picks: bool = False,
 ) -> None:
     cfg = load_config()
     ensure_db(cfg.database_path)
-    results = _base_recommendations(
-        cfg,
-        username,
-        sort="desc",
-        similar_user_limit=similar_user_limit,
-    )
+    results = ranked
+    if results is None:
+        results = _base_recommendations(cfg, username, "desc", similar_user_limit)
     if not results:
         console.print("[yellow]No recommendations to export.[/yellow]")
         return
@@ -605,6 +730,10 @@ def _export_html(
                 current_rank=current_rank,
                 previous_rank=previous_rank,
                 rank_change=rank_change,
+                weekly_pick=weekly_picks
+                and WEEKLY_FIXED_PICKS
+                < current_rank
+                <= WEEKLY_FIXED_PICKS + WEEKLY_ROTATING_PICKS,
             )
         )
     render_recs_html(username, films, provider_columns, Path(out))
@@ -638,10 +767,11 @@ def _refresh_similarity_pool(
     added_usernames: list[str] = []
     attempts = 0
     max_attempts = sample_count * 6
+    following_pages: dict[str, list[FolloweeSummary]] = {}
     while added < sample_count and attempts < max_attempts:
         attempts += 1
         base = random.choices(remaining, weights=weights, k=1)[0]
-        followee = _random_followee(base.username, cfg)
+        followee = _random_followee(base.username, cfg, following_pages)
         if not followee:
             continue
         try:
@@ -699,7 +829,9 @@ def _record_similarity_followee(cfg, base_username: str, followee) -> bool:
     return False
 
 
-def _random_followee(username: str, cfg):
+def _random_followee(
+    username: str, cfg, following_pages: dict[str, list[FolloweeSummary]]
+) -> FolloweeSummary | None:
     with repo.connect(cfg.database_path) as conn:
         following_count = repo.select_following_count(conn, username)
     pages = max(1, math.ceil(following_count / 10)) if following_count > 0 else 1
@@ -708,14 +840,23 @@ def _random_followee(username: str, cfg):
         url = f"https://letterboxd.com/{username}/following/"
     else:
         url = f"https://letterboxd.com/{username}/following/page/{page}/"
+
+    if url in following_pages:
+        entries = following_pages[url]
+        return random.choice(entries) if entries else None
+
     def fetch_entries():
         html = browser_fetch(url, user_agent=cfg.app.user_agent).content
+        if is_challenge_page(html):
+            return None
         return parse_following_entries(html)
 
     def on_error(exc: Exception, attempt: int) -> None:
         console.print(f"[yellow]Retry {attempt} for followees of {username}: {exc}[/yellow]")
 
     entries = retry(fetch_entries, attempts=3, delay_seconds=2.0, on_error=on_error)
+    if entries is not None:
+        following_pages[url] = entries
     if not entries:
         return None
     return random.choice(entries)

@@ -489,6 +489,40 @@ def select_film_slugs(conn: sqlite3.Connection, film_ids: list[int]) -> dict[int
     return {int(row[0]): str(row[1]) for row in rows}
 
 
+def select_rated_film_genres(
+    conn: sqlite3.Connection, username: str, slugs: list[str]
+) -> list[sqlite3.Row]:
+    if not slugs:
+        return []
+    placeholders = ",".join("?" for _ in slugs)
+    return conn.execute(
+        f"""
+        SELECT i.rating, f.genres
+        FROM interactions i
+        JOIN films f ON f.id = i.film_id
+        WHERE i.user_id = (SELECT id FROM users WHERE username = ?)
+          AND i.watched = 1 AND i.rating IS NOT NULL
+          AND f.letterboxd_id IN ({placeholders})
+        """,
+        (username, *slugs),
+    ).fetchall()
+
+
+def select_fresh_availability(
+    conn: sqlite3.Connection, region: str, ttl_days: int
+) -> set[int]:
+    return {
+        row[0]
+        for row in conn.execute(
+            """
+            SELECT film_id FROM film_availability_flags
+            WHERE region = ? AND last_updated >= datetime('now', ?)
+            """,
+            (region, f"-{ttl_days} days"),
+        )
+    }
+
+
 def upsert_film_availability_flags(
     conn: sqlite3.Connection,
     film_id: int,
