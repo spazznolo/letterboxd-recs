@@ -1,13 +1,85 @@
+from datetime import datetime, timedelta
+import json
 from pathlib import Path
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 from typer.testing import CliRunner
 
 from letterboxd_recs import cli
+from letterboxd_recs.availability.providers import showtime_key
 from letterboxd_recs.db import repo
 from letterboxd_recs.db.conn import ensure_db
 from letterboxd_recs.ingest.letterboxd import ingest
 from letterboxd_recs.models.social_simple import SocialScore
+
+
+def test_vancouver_showtimes_combines_sources_and_reuses_cache(
+    tmp_path, monkeypatch
+) -> None:
+    today = datetime.now(ZoneInfo("America/Vancouver")).date()
+    tomorrow = today + timedelta(days=1)
+    html = f"""<script>aMd("t12d{today:%m%d}",["one","two"]);</script>
+    <div class="movieblock" id="one"><h3 class="movietitle"><a href="/movies/film-2026">Film</a></h3></div>
+    <div class="movieblock" id="two"><h3 class="movietitle"><a href="/movies/classic-1990">Classic</a></h3></div>"""
+    catalog = [
+        {"id": 1, "name": "Film", "releaseDate": "2026-12-01", "filmUrl": "film"},
+        {
+            "id": 2,
+            "name": "Club Kid",
+            "releaseDate": "2026-11-13",
+            "filmUrl": "club-kid",
+        },
+        {
+            "id": 3,
+            "name": "Sold Out",
+            "releaseDate": "2026-12-01",
+            "filmUrl": "sold-out",
+        },
+    ]
+    movies = []
+    for entry in catalog:
+        sessions = [
+            {"showStartDateTime": f"{tomorrow}T15:00:00", "isSoldOut": entry["id"] == 3}
+        ]
+        sessions.append(
+            {"showStartDateTime": f"{tomorrow + timedelta(days=7)}T15:00:00"}
+        )
+        movies.append({"id": entry["id"], "experiences": [{"sessions": sessions}]})
+    payload = json.dumps(
+        {
+            "movies": catalog,
+            "theatres": [{"theatreId": 1147, "dates": [{"movies": movies}]}],
+        }
+    )
+    cfg = SimpleNamespace(
+        app=SimpleNamespace(region="CA", cache_dir=str(tmp_path), user_agent="test")
+    )
+    monkeypatch.setattr(
+        cli, "browser_fetch", lambda *args, **kwargs: SimpleNamespace(content=html)
+    )
+    monkeypatch.setattr(cli, "fetch_cineplex_showtimes", lambda *args, **kwargs: payload)
+
+    screenings = cli._vancouver_showtimes(cfg, refresh=True)
+    assert set(screenings) == {
+        showtime_key("Film", 2026),
+        showtime_key("Club Kid", 2026),
+        showtime_key("Classic", 1990),
+    }
+    assert screenings[showtime_key("Film", 2026)].until == tomorrow
+    assert screenings[showtime_key("Club Kid", 2026)].url == (
+        "https://www.cineplex.com/movie/club-kid"
+    )
+    assert screenings[showtime_key("Classic", 1990)].url.startswith(
+        "https://www.cinemaclock.com/"
+    )
+    assert cli._vancouver_showtimes(cfg) == screenings
+
+    def unavailable(*args, **kwargs):
+        raise ValueError("Cineplex unavailable")
+
+    monkeypatch.setattr(cli, "fetch_cineplex_showtimes", unavailable)
+    assert cli._vancouver_showtimes(cfg, refresh=True) == screenings
 
 
 def test_refresh_similarity_pool_uses_shallow_ingest_and_skips_failures(
@@ -101,7 +173,9 @@ def test_weekly_command_reuses_profiles_and_availability(tmp_path, monkeypatch) 
             fixture = "film_page.html"
         html = (fixture_dir / fixture).read_text()
         if fixture == "film_page.html":
-            html += """<p class="text-footer">100 mins</p><div id="tab-panel-details"><a href="/films/language/english/">English</a></div>"""
+            html = html.replace("/films/genre/comedy/", "/films/genre/animation/")
+            html = html.replace(">Comedy<", ">Animation<")
+            html += """<p class="text-footer">100 mins</p><div id="tab-panel-details"><h3>Language</h3><div><a href="/films/language/english/">English</a></div></div>"""
             html += """<p class="service" id="source-netflix"><a class="label"><span class="locale">CA</span></a><span class="options"><a class="-stream">Stream</a></span></p>"""
         return SimpleNamespace(content=html)
 
@@ -141,6 +215,8 @@ def test_weekly_command_reuses_profiles_and_availability(tmp_path, monkeypatch) 
     assert '"runtime_minutes": 100' in html
     assert '"streaming": ["netflix"]' in html
     assert '"languages": "English"' in html
+    assert '"original_language": "English"' in html
+    assert '"genres": ["Drama", "Animation"]' in html
     fetches.clear()
 
     full = CliRunner().invoke(cli.app, args + ["--full-refresh"])

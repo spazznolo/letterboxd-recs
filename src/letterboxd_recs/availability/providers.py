@@ -5,6 +5,7 @@ import json
 from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import NamedTuple
+import requests
 from bs4 import BeautifulSoup
 
 SOURCE_ALIASES: dict[str, str] = {
@@ -36,6 +37,10 @@ STREAM_MARKERS = ("stream", "play", "flatrate", "free", "ads")
 RENT_MARKERS = ("rent",)
 NEGATIVE_ONLY_MARKERS = ("buy", "disc")
 VANCOUVER_SHOWTIMES_URL = "https://www.cinemaclock.com/vancouver-bc/now-playing"
+CINEPLEX_API_URL = "https://apis.cineplex.com/prod/cpx/theatrical/api/v1"
+CINEPLEX_VANCOUVER_THEATRES = (1145, 1147, 1149, 1422)
+CINEPLEX_PUBLIC_WEB_KEY = "dcdac5601d864addbc2675a2e96cb1f8"
+SHOWTIME_WINDOW_DAYS = 7
 
 
 @dataclass(frozen=True)
@@ -56,8 +61,7 @@ class Showtime:
     until: date
 
 
-CARED_PROVIDER_COLUMNS: tuple[str, ...] = (
-    # Streaming subscriptions/ad-supported
+STREAMING_PROVIDER_PRIORITY: tuple[str, ...] = (
     "netflix",
     "disney_plus",
     "prime_video",
@@ -72,13 +76,17 @@ CARED_PROVIDER_COLUMNS: tuple[str, ...] = (
     "tubi",
     "youtube",
     "plex",
-    # Transactional stores
+)
+
+RENTAL_PROVIDER_PRIORITY: tuple[str, ...] = (
     "amazon",
     "apple_itunes",
     "google_play_movies",
     "cineplex",
     "cosmogo",
 )
+
+CARED_PROVIDER_COLUMNS = STREAMING_PROVIDER_PRIORITY + RENTAL_PROVIDER_PRIORITY
 
 
 def provider_columns() -> tuple[str, ...]:
@@ -167,7 +175,7 @@ def showtime_key(title: str, year: int | None) -> ShowtimeKey | None:
 
 def parse_vancouver_showtimes(html: str, today: date) -> dict[ShowtimeKey, Showtime]:
     """Match Vancouver screenings by title and release year for seven days."""
-    dates = [today + timedelta(days=offset) for offset in range(7)]
+    dates = [today + timedelta(days=offset) for offset in range(SHOWTIME_WINDOW_DAYS)]
     dates_by_key = {day.strftime("%m%d"): day for day in dates}
     last_screenings: dict[str, date] = {}
     for match in re.finditer(r'aMd\("t\d+d(\d{4})",\s*(\[[^\]]*\])\)', html):
@@ -193,6 +201,82 @@ def parse_vancouver_showtimes(html: str, today: date) -> dict[ShowtimeKey, Showt
         )
         if key not in result or result[key].until < until:
             result[key] = Showtime(url=url, until=until)
+    return result
+
+
+def fetch_cineplex_showtimes(today: date, user_agent: str) -> str:
+    """Fetch the Cineplex film catalog and Vancouver sessions."""
+    theatres = []
+    with requests.Session() as session:
+        session.headers.update(
+            {
+                "Ocp-Apim-Subscription-Key": CINEPLEX_PUBLIC_WEB_KEY,
+                "User-Agent": user_agent,
+                "Accept": "application/json",
+            }
+        )
+        response = session.get(
+            f"{CINEPLEX_API_URL}/movies", params={"language": "en-us"}, timeout=10
+        )
+        response.raise_for_status()
+        catalog = response.json()
+        if len(catalog["items"]) != catalog["totalCount"]:
+            raise ValueError("Incomplete Cineplex film catalog")
+        for offset in range(SHOWTIME_WINDOW_DAYS):
+            day = today + timedelta(days=offset)
+            for theatre_id in CINEPLEX_VANCOUVER_THEATRES:
+                response = session.get(
+                    f"{CINEPLEX_API_URL}/showtimes",
+                    params={
+                        "language": "en-us",
+                        "locationId": theatre_id,
+                        "date": day.isoformat(),
+                    },
+                    timeout=10,
+                )
+                response.raise_for_status()
+                if not response.content.strip():
+                    continue
+                try:
+                    theatres.extend(response.json() or [])
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Invalid Cineplex sessions for theatre {theatre_id} on {day}"
+                    ) from exc
+    return json.dumps({"movies": catalog["items"], "theatres": theatres})
+
+
+def parse_cineplex_showtimes(payload: str, today: date) -> dict[ShowtimeKey, Showtime]:
+    """Match Cineplex screenings to the catalog title and release year."""
+    data = json.loads(payload)
+    catalog = {movie["id"]: movie for movie in data["movies"]}
+    end = today + timedelta(days=SHOWTIME_WINDOW_DAYS - 1)
+    result: dict[ShowtimeKey, Showtime] = {}
+    for theatre in data["theatres"]:
+        if theatre["theatreId"] not in CINEPLEX_VANCOUVER_THEATRES:
+            continue
+        for day in theatre["dates"]:
+            for movie in day["movies"]:
+                entry = catalog.get(movie["id"])
+                if not entry or not entry.get("releaseDate") or not entry.get("name"):
+                    continue
+                slug = entry.get("filmUrl") or ""
+                if not re.fullmatch(r"[a-z0-9-]+", slug):
+                    continue
+                year = date.fromisoformat(entry["releaseDate"][:10]).year
+                key = showtime_key(entry["name"], year)
+                for experience in movie["experiences"]:
+                    for session in experience["sessions"]:
+                        if session.get("isSoldOut") or session.get("isInThePast"):
+                            continue
+                        screening = date.fromisoformat(session["showStartDateTime"][:10])
+                        if not today <= screening <= end:
+                            continue
+                        if key not in result or screening > result[key].until:
+                            result[key] = Showtime(
+                                url=f"https://www.cineplex.com/movie/{slug}",
+                                until=screening,
+                            )
     return result
 
 

@@ -589,10 +589,18 @@ def save_film_details(
     conn.execute(
         """
         UPDATE films SET runtime_minutes = COALESCE(?, runtime_minutes),
-                         languages = COALESCE(?, languages)
+                         languages = COALESCE(?, languages),
+                         original_language = COALESCE(?, original_language),
+                         genres = COALESCE(?, genres)
         WHERE id = ?
         """,
-        (details.runtime_minutes, details.languages, film_id),
+        (
+            details.runtime_minutes,
+            details.languages,
+            details.original_language,
+            details.genres,
+            film_id,
+        ),
     )
 
 
@@ -603,7 +611,7 @@ def select_film_details(
         return {}
     placeholders = ",".join("?" for _ in film_ids)
     rows = conn.execute(
-        f"SELECT id, runtime_minutes, languages FROM films WHERE id IN ({placeholders})",
+        f"SELECT id, runtime_minutes, languages, original_language, genres FROM films WHERE id IN ({placeholders})",
         film_ids,
     )
     return {row["id"]: row for row in rows}

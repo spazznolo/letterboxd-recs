@@ -30,10 +30,12 @@ class Profile:
 class FilmDetails:
     runtime_minutes: int | None
     languages: str | None
+    original_language: str | None = None
+    genres: str | None = None
 
 
 def parse_film_details(html: str) -> FilmDetails:
-    """Read the runtime and spoken languages from the film details."""
+    """Read the runtime, languages, and genres."""
     soup = BeautifulSoup(html, "lxml")
     runtime_minutes = None
     footer = soup.select_one("p.text-footer")
@@ -63,9 +65,26 @@ def parse_film_details(html: str) -> FilmDetails:
         link.get_text(" ", strip=True)
         for link in soup.select('#tab-panel-details a[href*="/films/language/"]')
     )
+    original_language = None
+    for heading in soup.select("#tab-panel-details h3, #tab-panel-details h4"):
+        if heading.get_text(" ", strip=True).casefold() not in (
+            "primary language",
+            "language",
+        ):
+            continue
+        group = heading.find_next_sibling()
+        if group is not None:
+            link = group.select_one('a[href*="/films/language/"]')
+            if link is not None:
+                original_language = (
+                    " ".join(link.get_text(" ", strip=True).split()) or None
+                )
+        break
     return FilmDetails(
         runtime_minutes=runtime_minutes,
         languages=", ".join(name for name in languages if name) or None,
+        original_language=original_language,
+        genres=", ".join(parse_genres_page(soup)) or None,
     )
 
 
@@ -94,7 +113,7 @@ def parse_film_page(html: str) -> tuple[str | None, int | None, list[str]]:
             title = meta["content"].strip()
             title, year = _normalize_title_year(title, year)
 
-    genres = parse_genres_page(html)
+    genres = parse_genres_page(soup)
 
     return title, year, genres
 
@@ -343,35 +362,16 @@ def _normalize_title_year(title: str | None, year: int | None) -> tuple[str | No
     return title, year
 
 
-def parse_genres_page(html: str) -> list[str]:
-    soup = BeautifulSoup(html, "lxml")
-    tab = soup.select_one("#tab-genres") or soup
-    genres: list[str] = []
-
-    heading = None
-    for h3 in tab.select("h3"):
-        span = h3.find("span")
-        if span and span.get_text(strip=True).lower() == "genres":
-            heading = h3
-            break
-
-    if heading:
-        block = heading.find_next_sibling("div")
-        candidates = block.select("a.text-slug") if block else tab.select("a.text-slug")
-    else:
-        candidates = tab.select("a.text-slug")
-
-    for tag in candidates:
-        href = tag.get("href", "")
-        text = tag.get_text(strip=True)
-        if not text:
-            continue
-        if "/films/genre/" not in href:
-            continue
-        if text not in genres:
-            genres.append(text)
-
-    return genres
+def parse_genres_page(html: str | BeautifulSoup) -> list[str]:
+    soup = BeautifulSoup(html, "lxml") if isinstance(html, str) else html
+    tab = soup.select_one("#tab-panel-genres, #tab-genres")
+    candidates = (
+        tab.select('a[href*="/films/genre/"]')
+        if tab is not None
+        else soup.select('a.text-slug[href*="/films/genre/"]')
+    )
+    genres = (tag.get_text(" ", strip=True) for tag in candidates)
+    return list(dict.fromkeys(genre for genre in genres if genre))
 
 
 def merge_items(items: Iterable[FilmItem]) -> dict[str, FilmItem]:

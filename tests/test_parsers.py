@@ -107,9 +107,14 @@ def test_availability_methods_and_film_details() -> None:
     <p id="source-youtube" class="service"><span class="options">
       <a class="-rent">Rent</a><a class="-stream">Stream</a></span></p>
     <p class="text-footer">113 mins</p><div id="tab-panel-details">
+      <h3>Primary Language</h3><div><a href="/films/language/french/">French</a></div>
+      <h3>Spoken Languages</h3><div>
       <a href="/films/language/french/">French</a>
-      <a href="/films/language/french/">French</a>
-      <a href="/films/language/english/">English</a></div>"""
+      <a href="/films/language/english/">English</a></div></div>
+    <div id="tab-panel-genres"><h3>Genres</h3>
+      <a href="/films/genre/fantasy/">Fantasy</a>
+      <a href="/films/genre/animation/">Animation</a>
+      <a href="/films/theme/fairy-tale/">Fairy tale</a></div>"""
     )
     offers = parse_availability_offers(html)
     assert offers.streaming == {"netflix", "youtube"}
@@ -117,6 +122,28 @@ def test_availability_methods_and_film_details() -> None:
     details = parse_film_details(html)
     assert details.runtime_minutes == 113
     assert details.languages == "French, English"
+    assert details.original_language == "French"
+    assert details.genres == "Fantasy, Animation"
+
+
+def test_original_language_requires_a_primary_language_label() -> None:
+    html = """<div id="tab-panel-details">
+    <h3>Spoken Languages</h3><div><a href="/films/language/english/">English</a></div>
+    <h3>Primary Language</h3><div><a href="/films/language/japanese/">Japanese</a></div>
+    </div>"""
+    assert parse_film_details(html).original_language == "Japanese"
+    assert (
+        parse_film_details(
+            html.replace("Primary Language", "Spoken Languages")
+        ).original_language
+        is None
+    )
+    assert (
+        parse_film_details(
+            html.replace("Primary Language", "Language")
+        ).original_language
+        == "Japanese"
+    )
 
 
 def test_availability_offers_only_include_the_requested_region() -> None:

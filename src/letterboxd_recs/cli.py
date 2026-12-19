@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 import math
 import json
 import random
+import requests
 import sqlite3
 import typer
 from rich.console import Console
@@ -21,7 +22,9 @@ from letterboxd_recs.availability.providers import (
     Showtime,
     ShowtimeKey,
     VANCOUVER_SHOWTIMES_URL,
+    fetch_cineplex_showtimes,
     parse_availability_offers,
+    parse_cineplex_showtimes,
     parse_vancouver_showtimes,
     showtime_key,
     availability_region,
@@ -201,7 +204,9 @@ def _vancouver_showtimes(cfg, *, refresh: bool = False) -> dict[ShowtimeKey, Sho
     if cfg.app.region != "CA":
         return {}
     today = datetime.now(ZoneInfo("America/Vancouver")).date()
-    entry = FileCache(Path(cfg.app.cache_dir)).entry("showtimes", "vancouver.html")
+    cache = FileCache(Path(cfg.app.cache_dir))
+    entry = cache.entry("showtimes", "vancouver.html")
+    screenings = {}
     if refresh:
         try:
             html = browser_fetch(
@@ -210,17 +215,34 @@ def _vancouver_showtimes(cfg, *, refresh: bool = False) -> dict[ShowtimeKey, Sho
             screenings = parse_vancouver_showtimes(html, today)
             if screenings:
                 entry.write_text(html)
-                return screenings
         except (RuntimeError, ValueError, OSError) as exc:
             console.print(f"[yellow]Vancouver showtimes refresh failed: {exc}[/yellow]")
-    if entry.is_fresh(7):
+    if not screenings and entry.is_fresh(7):
         try:
-            return parse_vancouver_showtimes(entry.read_text(), today)
+            screenings = parse_vancouver_showtimes(entry.read_text(), today)
         except (ValueError, OSError) as exc:
             console.print(
                 f"[yellow]Cached Vancouver showtimes could not be read: {exc}[/yellow]"
             )
-    return {}
+
+    cineplex_entry = cache.entry("showtimes", "vancouver-cineplex.json")
+    cineplex = None
+    if refresh:
+        try:
+            payload = fetch_cineplex_showtimes(today, cfg.app.user_agent)
+            cineplex = parse_cineplex_showtimes(payload, today)
+            cineplex_entry.write_text(payload)
+        except (requests.RequestException, ValueError, OSError, KeyError, TypeError) as exc:
+            console.print(f"[yellow]Cineplex showtimes refresh failed: {exc}[/yellow]")
+    if cineplex is None and cineplex_entry.is_fresh(7):
+        try:
+            cineplex = parse_cineplex_showtimes(cineplex_entry.read_text(), today)
+        except (ValueError, OSError, KeyError, TypeError) as exc:
+            console.print(f"[yellow]Cached Cineplex showtimes could not be read: {exc}[/yellow]")
+    for key, screening in (cineplex or {}).items():
+        if key not in screenings or screening.until > screenings[key].until:
+            screenings[key] = screening
+    return screenings
 
 
 def _update_top_availability(
@@ -263,7 +285,8 @@ def _update_top_availability(
                 item.film_id in fresh
                 and detail
                 and detail["runtime_minutes"]
-                and detail["languages"]
+                and detail["original_language"]
+                and detail["genres"]
             ):
                 cached += 1
                 continue
@@ -792,7 +815,12 @@ def _export_html(
         provider_flags = dict.fromkeys(streaming + rentals, True)
         provider_columns.update(provider_flags)
         detail = details.get(item.film_id)
-        genres = [g.strip() for g in (item.genres or "").split(",") if g.strip()]
+        source_genres = detail["genres"] if detail else None
+        genres = [
+            genre.strip()
+            for genre in (source_genres or item.genres or "").split(",")
+            if genre.strip()
+        ]
         identity = film_identity_key(
             {
                 "title": item.title,
@@ -820,6 +848,7 @@ def _export_html(
                 showtimes_until=screening.until.isoformat() if screening else None,
                 runtime_minutes=detail["runtime_minutes"] if detail else None,
                 languages=detail["languages"] if detail else None,
+                original_language=detail["original_language"] if detail else None,
                 current_rank=current_rank,
                 previous_rank=previous_rank,
                 rank_change=rank_change,

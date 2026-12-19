@@ -17,7 +17,8 @@ CREATE TABLE IF NOT EXISTS films (
     year INTEGER,
     genres TEXT,
     runtime_minutes INTEGER,
-    languages TEXT
+    languages TEXT,
+    original_language TEXT
 );
 
 CREATE TABLE IF NOT EXISTS interactions (

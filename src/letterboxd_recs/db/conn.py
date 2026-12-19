@@ -20,6 +20,7 @@ def ensure_db(path: str) -> None:
         for name, col_type in {
             "runtime_minutes": "INTEGER",
             "languages": "TEXT",
+            "original_language": "TEXT",
         }.items():
             if name not in film_columns:
                 conn.execute(f"ALTER TABLE films ADD COLUMN {name} {col_type}")

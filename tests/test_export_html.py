@@ -197,7 +197,11 @@ def test_export_requires_verified_offers_or_local_showtimes(
                 "SELECT id FROM films WHERE letterboxd_id = ?", (f"film-{rank}",)
             ).fetchone()[0]
             films.append(SocialScore(film_id, name, 2026, "Drama", 10 - rank))
-            repo.save_film_details(conn, film_id, FilmDetails(100, "French, English"))
+            repo.save_film_details(
+                conn,
+                film_id,
+                FilmDetails(100, "French, English", original_language="French"),
+            )
         repo.upsert_film_availability_flags(
             conn,
             films[1].film_id,
@@ -235,9 +239,12 @@ def test_export_requires_verified_offers_or_local_showtimes(
     assert records[1]["showtimes_url"] == url
     assert records[2]["streaming"] == ["netflix"]
     assert all(
-        film["runtime_minutes"] == 100 and film["languages"] == "French, English"
+        film["runtime_minutes"] == 100 and film["original_language"] == "French"
         for film in records
     )
+    priority = _extract_payload(out)["provider_priority"]
+    assert priority["stream"][:3] == ["netflix", "disney_plus", "prime_video"]
+    assert priority["rent"][:3] == ["amazon", "apple_itunes", "google_play_movies"]
 
 
 def test_export_html_includes_sortable_rank_and_movement_controls(tmp_path) -> None:
