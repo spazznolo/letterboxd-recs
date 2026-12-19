@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 from typing import Iterable
 
-from letterboxd_recs.ingest.letterboxd.parse import FilmItem, Profile
+from letterboxd_recs.availability.providers import CARED_PROVIDER_COLUMNS
+from letterboxd_recs.ingest.letterboxd.parse import FilmDetails, FilmItem, Profile
 
 
 def connect(path: str) -> sqlite3.Connection:
@@ -517,6 +519,7 @@ def select_fresh_availability(
             """
             SELECT film_id FROM film_availability_flags
             WHERE region = ? AND last_updated >= datetime('now', ?)
+              AND streaming_providers IS NOT NULL AND rental_providers IS NOT NULL
             """,
             (region, f"-{ttl_days} days"),
         )
@@ -529,9 +532,16 @@ def upsert_film_availability_flags(
     region: str,
     flags: dict[str, bool],
     has_stream: bool = False,
+    *,
+    streaming: set[str] | None = None,
+    rentals: set[str] | None = None,
 ) -> None:
     valid_columns = select_availability_columns(conn)
-    known_flags = {k: bool(v) for k, v in flags.items() if k in valid_columns}
+    known_flags = {
+        key: bool(flags.get(key, False))
+        for key in CARED_PROVIDER_COLUMNS
+        if key in valid_columns
+    }
     conn.execute(
         """
         INSERT INTO film_availability_flags (film_id, region, stream, last_updated)
@@ -544,8 +554,19 @@ def upsert_film_availability_flags(
         (film_id, region, int(has_stream)),
     )
 
-    updates = ['region = ?', 'stream = ?', "last_updated = datetime('now')"]
-    params: list[object] = [region, int(has_stream)]
+    updates = [
+        "region = ?",
+        "stream = ?",
+        "streaming_providers = ?",
+        "rental_providers = ?",
+        "last_updated = datetime('now')",
+    ]
+    params: list[object] = [
+        region,
+        int(has_stream),
+        json.dumps(sorted(streaming)) if streaming is not None else None,
+        json.dumps(sorted(rentals)) if rentals is not None else None,
+    ]
     for col in sorted(known_flags.keys()):
         _validate_availability_column(col)
         updates.append(f'"{col}" = ?')
@@ -560,6 +581,47 @@ def upsert_film_availability_flags(
         """,
         tuple(params),
     )
+
+
+def save_film_details(
+    conn: sqlite3.Connection, film_id: int, details: FilmDetails
+) -> None:
+    conn.execute(
+        """
+        UPDATE films SET runtime_minutes = COALESCE(?, runtime_minutes),
+                         languages = COALESCE(?, languages)
+        WHERE id = ?
+        """,
+        (details.runtime_minutes, details.languages, film_id),
+    )
+
+
+def select_film_details(
+    conn: sqlite3.Connection, film_ids: list[int]
+) -> dict[int, sqlite3.Row]:
+    if not film_ids:
+        return {}
+    placeholders = ",".join("?" for _ in film_ids)
+    rows = conn.execute(
+        f"SELECT id, runtime_minutes, languages FROM films WHERE id IN ({placeholders})",
+        film_ids,
+    )
+    return {row["id"]: row for row in rows}
+
+
+def select_verified_offers(
+    conn: sqlite3.Connection, region: str, ttl_days: int
+) -> dict[int, sqlite3.Row]:
+    rows = conn.execute(
+        """
+        SELECT film_id, streaming_providers, rental_providers
+        FROM film_availability_flags
+        WHERE region = ? AND last_updated >= datetime('now', ?)
+          AND streaming_providers IS NOT NULL AND rental_providers IS NOT NULL
+        """,
+        (region, f"-{ttl_days} days"),
+    )
+    return {row["film_id"]: row for row in rows}
 
 
 def select_available_film_ids(

@@ -1,13 +1,20 @@
 from pathlib import Path
+from datetime import date
 
 from letterboxd_recs.availability import (
     extract_availability_csi_url,
     parse_availability_sources,
     parse_where_to_watch_flags,
 )
+from letterboxd_recs.availability.providers import (
+    parse_availability_offers,
+    parse_vancouver_showtimes,
+    showtime_key,
+)
 from letterboxd_recs.ingest.letterboxd.parse import (
     is_challenge_page,
     parse_diary,
+    parse_film_details,
     parse_film_page,
     parse_films_list,
     parse_genres_page,
@@ -91,6 +98,51 @@ def test_where_to_watch_parsing() -> None:
     assert "netflix" in providers
     assert "apple_itunes" in providers
     assert "amazon" not in providers
+
+
+def test_availability_methods_and_film_details() -> None:
+    html = (
+        load("where_to_watch.html")
+        + """
+    <p id="source-youtube" class="service"><span class="options">
+      <a class="-rent">Rent</a><a class="-stream">Stream</a></span></p>
+    <p class="text-footer">113 mins</p><div id="tab-panel-details">
+      <a href="/films/language/french/">French</a>
+      <a href="/films/language/french/">French</a>
+      <a href="/films/language/english/">English</a></div>"""
+    )
+    offers = parse_availability_offers(html)
+    assert offers.streaming == {"netflix", "youtube"}
+    assert offers.rentals == {"apple_itunes", "youtube"}
+    details = parse_film_details(html)
+    assert details.runtime_minutes == 113
+    assert details.languages == "French, English"
+
+
+def test_availability_offers_only_include_the_requested_region() -> None:
+    html = """<section class="services">
+    <p id="source-netflix" class="service"><a class="label"><span class="locale">CA</span></a>
+    <span class="options"><a class="-stream">Play</a></span></p>
+    <p id="source-vudu" class="service"><a class="label"><span class="locale">US</span></a>
+    <span class="options"><a class="-rent">Rent</a></span></p>
+    <p id="source-tubi" class="service"><span class="options"><a class="-stream">Play</a></span></p>
+    </section>"""
+    offers = parse_availability_offers(html, region="CA")
+    assert offers.streaming == {"netflix"}
+    assert not offers.rentals
+
+
+def test_showtimes_require_a_screening_and_match_the_release_year() -> None:
+    html = """<script>
+    aMd("t12d1231",["fen1"]);aMd("t12d0102",["fen1"]);
+    aMd("t12c0102",["fen2"]);aMd("t12d1230",["fen3"]);
+    </script>
+    <div class="movieblock" id="fen1"><h3 class="movietitle"><a href="/movies/film-2026">Film</a></h3></div>
+    <div class="movieblock" id="fen2"><h3 class="movietitle"><a href="/movies/missing-2026">Missing</a></h3></div>
+    <div class="movieblock" id="fen3"><h3 class="movietitle"><a href="/movies/film-1990">Film</a></h3></div>"""
+    results = parse_vancouver_showtimes(html, date(2026, 12, 31))
+    assert set(results) == {showtime_key("Film", 2026)}
+    assert results[showtime_key("Film", 2026)].until == date(2027, 1, 2)
 
 
 def test_csi_availability_url_and_source_provider_mapping() -> None:

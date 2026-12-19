@@ -7,16 +7,24 @@ from typing import NamedTuple
 from zoneinfo import ZoneInfo
 
 import math
+import json
 import random
 import sqlite3
 import typer
 from rich.console import Console
 
 from letterboxd_recs.availability import (
-    CARED_PROVIDER_COLUMNS,
     extract_availability_csi_url,
-    parse_availability_sources,
     provider_column_from_arg,
+)
+from letterboxd_recs.availability.providers import (
+    Showtime,
+    ShowtimeKey,
+    VANCOUVER_SHOWTIMES_URL,
+    parse_availability_offers,
+    parse_vancouver_showtimes,
+    showtime_key,
+    availability_region,
 )
 from letterboxd_recs.config import load_config
 from letterboxd_recs.db import repo
@@ -29,7 +37,10 @@ from letterboxd_recs.export.html import (
 )
 from letterboxd_recs.ingest.letterboxd.browser import fetch_html as browser_fetch
 from letterboxd_recs.ingest.letterboxd.ingest import ingest_user, recent_rated_films
-from letterboxd_recs.ingest.letterboxd.parse import is_challenge_page
+from letterboxd_recs.ingest.letterboxd.parse import (
+    is_challenge_page,
+    parse_film_details,
+)
 from letterboxd_recs.ingest.letterboxd.social import (
     FolloweeSummary,
     parse_following_entries,
@@ -41,6 +52,7 @@ from letterboxd_recs.models.social_simple import (
     compute_similarity_scores,
 )
 from letterboxd_recs.util.retry import retry
+from letterboxd_recs.util.cache import FileCache
 
 app = typer.Typer(add_completion=False)
 console = Console()
@@ -185,6 +197,32 @@ def _rotate_weekly_picks(
     return ranked[:WEEKLY_FIXED_PICKS] + rotating + remaining
 
 
+def _vancouver_showtimes(cfg, *, refresh: bool = False) -> dict[ShowtimeKey, Showtime]:
+    if cfg.app.region != "CA":
+        return {}
+    today = datetime.now(ZoneInfo("America/Vancouver")).date()
+    entry = FileCache(Path(cfg.app.cache_dir)).entry("showtimes", "vancouver.html")
+    if refresh:
+        try:
+            html = browser_fetch(
+                VANCOUVER_SHOWTIMES_URL, user_agent=cfg.app.user_agent
+            ).content
+            screenings = parse_vancouver_showtimes(html, today)
+            if screenings:
+                entry.write_text(html)
+                return screenings
+        except (RuntimeError, ValueError, OSError) as exc:
+            console.print(f"[yellow]Vancouver showtimes refresh failed: {exc}[/yellow]")
+    if entry.is_fresh(7):
+        try:
+            return parse_vancouver_showtimes(entry.read_text(), today)
+        except (ValueError, OSError) as exc:
+            console.print(
+                f"[yellow]Cached Vancouver showtimes could not be read: {exc}[/yellow]"
+            )
+    return {}
+
+
 def _update_top_availability(
     cfg,
     username: str,
@@ -193,14 +231,22 @@ def _update_top_availability(
     *,
     ranked: list[SocialScore] | None = None,
     ttl_days: int | None = None,
+    showtimes: dict[ShowtimeKey, Showtime] | None = None,
 ) -> AvailabilityUpdate:
     if ranked is None:
         ranked = _base_recommendations(cfg, username, "desc", similar_user_limit)
-    top = ranked[:top_n]
+    top = list(ranked[:top_n])
+    if showtimes:
+        top.extend(
+            item
+            for item in ranked[top_n:5000]
+            if showtime_key(item.title, item.year) in showtimes
+        )
     if not top:
         return AvailabilityUpdate(updated=0, skipped_without_slug=0, cached=0)
     with repo.connect(cfg.database_path) as conn:
         slugs = repo.select_film_slugs(conn, [r.film_id for r in top])
+        details = repo.select_film_details(conn, [r.film_id for r in top])
         fresh = set()
         if ttl_days is not None:
             fresh = repo.select_fresh_availability(conn, cfg.app.region, ttl_days)
@@ -212,33 +258,61 @@ def _update_top_availability(
             if not slug:
                 skipped += 1
                 continue
-            if item.film_id in fresh:
+            detail = details.get(item.film_id)
+            if (
+                item.film_id in fresh
+                and detail
+                and detail["runtime_minutes"]
+                and detail["languages"]
+            ):
                 cached += 1
                 continue
             url = f"https://letterboxd.com/film/{slug}/"
-            html = browser_fetch(url, user_agent=cfg.app.user_agent).content
+            try:
+                html = browser_fetch(url, user_agent=cfg.app.user_agent).content
+            except RuntimeError as exc:
+                console.print(
+                    f"[yellow]Availability fetch failed for {slug}: {exc}[/yellow]"
+                )
+                continue
             if is_challenge_page(html):
                 console.print(f"[yellow]Availability blocked for {slug}[/yellow]")
                 continue
-            source_flags: dict[str, bool] = {}
-            base_flags, has_stream = parse_availability_sources(html)
-            source_flags.update(base_flags)
+            repo.save_film_details(conn, item.film_id, parse_film_details(html))
+            detected_region = availability_region(html)
+            if detected_region and detected_region != cfg.app.region:
+                console.print(
+                    f"[yellow]Availability region mismatch for {slug}: {detected_region}[/yellow]"
+                )
+                continue
+            offers = parse_availability_offers(html, cfg.app.region)
             csi_url = extract_availability_csi_url(html)
             if csi_url:
-                csi_html = browser_fetch(csi_url, user_agent=cfg.app.user_agent).content
+                try:
+                    csi_html = browser_fetch(
+                        csi_url, user_agent=cfg.app.user_agent
+                    ).content
+                except RuntimeError as exc:
+                    console.print(
+                        f"[yellow]Availability fetch failed for {slug}: {exc}[/yellow]"
+                    )
+                    continue
                 if is_challenge_page(csi_html):
                     console.print(f"[yellow]Availability blocked for {slug}[/yellow]")
                     continue
-                csi_flags, csi_has_stream = parse_availability_sources(csi_html)
-                has_stream = has_stream or csi_has_stream
-                for key, val in csi_flags.items():
-                    source_flags[key] = source_flags.get(key, False) or val
+                csi_offers = parse_availability_offers(csi_html, cfg.app.region)
+                for key, val in csi_offers.flags.items():
+                    offers.flags[key] = offers.flags.get(key, False) or val
+                offers.streaming.update(csi_offers.streaming)
+                offers.rentals.update(csi_offers.rentals)
             repo.upsert_film_availability_flags(
                 conn,
                 item.film_id,
                 cfg.app.region,
-                source_flags,
-                has_stream=has_stream,
+                offers.flags,
+                has_stream=bool(offers.streaming),
+                streaming=offers.streaming,
+                rentals=offers.rentals,
             )
             updated += 1
         conn.commit()
@@ -407,11 +481,13 @@ def update_availability(
     """Scrape where-to-watch providers for the top-N recommended films."""
     cfg = load_config()
     ensure_db(cfg.database_path)
+    showtimes = _vancouver_showtimes(cfg, refresh=True)
     availability = _update_top_availability(
         cfg,
         username=username,
         top_n=top_n,
         similar_user_limit=similar_users,
+        showtimes=showtimes,
     )
     console.print(
         f"Availability update complete: updated={availability.updated} "
@@ -461,12 +537,14 @@ def weekly(
     console.print(f"Ranking elapsed: {perf_counter() - started:.1f}s")
 
     started = perf_counter()
+    showtimes = _vancouver_showtimes(cfg, refresh=True)
     availability = _update_top_availability(
         cfg,
         username=username,
         top_n=top_n,
         ranked=ranked,
         ttl_days=None if full_refresh else WEEKLY_AVAILABILITY_TTL_DAYS,
+        showtimes=showtimes,
     )
     console.print(
         f"Availability update complete: updated={availability.updated} cached={availability.cached} "
@@ -481,6 +559,7 @@ def weekly(
         similar_user_limit=similar_users,
         ranked=ranked,
         weekly_picks=len(base_ranked) >= WEEKLY_CANDIDATE_LIMIT,
+        showtimes=showtimes,
     )
     if ranked and mirror_out is not None:
         mirror_path = Path(mirror_out)
@@ -678,6 +757,7 @@ def _export_html(
     *,
     ranked: list[SocialScore] | None = None,
     weekly_picks: bool = False,
+    showtimes: dict[ShowtimeKey, Showtime] | None = None,
 ) -> None:
     cfg = load_config()
     ensure_db(cfg.database_path)
@@ -690,21 +770,28 @@ def _export_html(
     results = results[:limit]
     previous_rankings = load_previous_rankings(Path(out))
     film_ids = [item.film_id for item in results]
-    provider_columns = list(CARED_PROVIDER_COLUMNS)
+    if showtimes is None:
+        showtimes = _vancouver_showtimes(cfg)
     with repo.connect(cfg.database_path) as conn:
         slug_map = repo.select_film_slugs(conn, film_ids)
-        availability = repo.select_availability_map(
-            conn,
-            film_ids,
-            ["stream"] + provider_columns,
+        availability = repo.select_verified_offers(
+            conn, cfg.app.region, WEEKLY_AVAILABILITY_TTL_DAYS
         )
+        details = repo.select_film_details(conn, film_ids)
     films: list[ExportFilm] = []
+    provider_columns: set[str] = set()
     for current_rank, item in enumerate(results, start=1):
         slug = slug_map.get(item.film_id)
         letterboxd_url = f"https://letterboxd.com/film/{slug}/" if slug else None
-        flags = availability.get(item.film_id, {})
-        stream_flag = bool(flags.get("stream", False))
-        provider_flags = {col: bool(flags.get(col, False)) for col in provider_columns}
+        offers = availability.get(item.film_id)
+        streaming = tuple(json.loads(offers["streaming_providers"])) if offers else ()
+        rentals = tuple(json.loads(offers["rental_providers"])) if offers else ()
+        screening = showtimes.get(showtime_key(item.title, item.year))
+        if not streaming and not rentals and screening is None:
+            continue
+        provider_flags = dict.fromkeys(streaming + rentals, True)
+        provider_columns.update(provider_flags)
+        detail = details.get(item.film_id)
         genres = [g.strip() for g in (item.genres or "").split(",") if g.strip()]
         identity = film_identity_key(
             {
@@ -726,7 +813,13 @@ def _export_html(
                 score_scaled=item.score,
                 letterboxd_url=letterboxd_url,
                 providers=provider_flags,
-                stream=stream_flag,
+                stream=bool(streaming),
+                streaming=streaming,
+                rentals=rentals,
+                showtimes_url=screening.url if screening else None,
+                showtimes_until=screening.until.isoformat() if screening else None,
+                runtime_minutes=detail["runtime_minutes"] if detail else None,
+                languages=detail["languages"] if detail else None,
                 current_rank=current_rank,
                 previous_rank=previous_rank,
                 rank_change=rank_change,
@@ -736,7 +829,7 @@ def _export_html(
                 <= WEEKLY_FIXED_PICKS + WEEKLY_ROTATING_PICKS,
             )
         )
-    render_recs_html(username, films, provider_columns, Path(out))
+    render_recs_html(username, films, sorted(provider_columns), Path(out))
     console.print(f"Exported {len(films)} films to {out}")
 
 

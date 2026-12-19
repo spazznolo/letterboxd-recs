@@ -15,7 +15,9 @@ CREATE TABLE IF NOT EXISTS films (
     letterboxd_id TEXT UNIQUE,
     title TEXT NOT NULL,
     year INTEGER,
-    genres TEXT
+    genres TEXT,
+    runtime_minutes INTEGER,
+    languages TEXT
 );
 
 CREATE TABLE IF NOT EXISTS interactions (
@@ -94,6 +96,8 @@ CREATE TABLE IF NOT EXISTS film_availability_flags (
     google_play_movies BOOLEAN NOT NULL DEFAULT 0,
     cineplex BOOLEAN NOT NULL DEFAULT 0,
     cosmogo BOOLEAN NOT NULL DEFAULT 0,
+    streaming_providers TEXT,
+    rental_providers TEXT,
     last_updated TEXT NOT NULL,
     FOREIGN KEY (film_id) REFERENCES films(id)
 );

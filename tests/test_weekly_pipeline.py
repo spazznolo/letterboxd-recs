@@ -99,10 +99,15 @@ def test_weekly_command_reuses_profiles_and_availability(tmp_path, monkeypatch) 
             fixture = "watchlist.html"
         elif "/film/" in url:
             fixture = "film_page.html"
-        return SimpleNamespace(content=(fixture_dir / fixture).read_text())
+        html = (fixture_dir / fixture).read_text()
+        if fixture == "film_page.html":
+            html += """<p class="text-footer">100 mins</p><div id="tab-panel-details"><a href="/films/language/english/">English</a></div>"""
+            html += """<p class="service" id="source-netflix"><a class="label"><span class="locale">CA</span></a><span class="options"><a class="-stream">Stream</a></span></p>"""
+        return SimpleNamespace(content=html)
 
     monkeypatch.setattr(ingest, "browser_fetch", fetch)
     monkeypatch.setattr(cli, "browser_fetch", fetch)
+    monkeypatch.setattr(cli, "_vancouver_showtimes", lambda *args, **kwargs: {})
     monkeypatch.setattr(
         cli,
         "compute_similarity_scores",
@@ -132,6 +137,10 @@ def test_weekly_command_reuses_profiles_and_availability(tmp_path, monkeypatch) 
     assert len(fetches) == 5
     assert "cached=1" in incremental.output
     assert Path("one.html").read_bytes() == Path("two.html").read_bytes()
+    html = Path("one.html").read_text()
+    assert '"runtime_minutes": 100' in html
+    assert '"streaming": ["netflix"]' in html
+    assert '"languages": "English"' in html
     fetches.clear()
 
     full = CliRunner().invoke(cli.app, args + ["--full-refresh"])

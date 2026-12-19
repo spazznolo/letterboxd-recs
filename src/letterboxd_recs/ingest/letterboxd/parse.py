@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import re
 from typing import Iterable
 
@@ -23,6 +24,49 @@ class FilmItem:
 class Profile:
     username: str
     display_name: str | None
+
+
+@dataclass(frozen=True)
+class FilmDetails:
+    runtime_minutes: int | None
+    languages: str | None
+
+
+def parse_film_details(html: str) -> FilmDetails:
+    """Read the runtime and spoken languages from the film details."""
+    soup = BeautifulSoup(html, "lxml")
+    runtime_minutes = None
+    footer = soup.select_one("p.text-footer")
+    if footer:
+        match = re.search(r"\b(\d+)\s*mins?\b", footer.get_text(" ", strip=True))
+        if match:
+            runtime_minutes = int(match[1]) or None
+
+    if runtime_minutes is None:
+        script = soup.select_one('script[type="application/ld+json"]')
+        if script:
+            try:
+                metadata = json.loads(
+                    re.sub(r"/\*.*?\*/", "", script.get_text(), flags=re.S)
+                )
+                duration = re.fullmatch(
+                    r"PT(?:(\d+)H)?(?:(\d+)M)?", metadata.get("duration", "")
+                )
+                if duration:
+                    runtime_minutes = (
+                        60 * int(duration[1] or 0) + int(duration[2] or 0)
+                    ) or None
+            except (ValueError, AttributeError, TypeError):
+                pass
+
+    languages = dict.fromkeys(
+        link.get_text(" ", strip=True)
+        for link in soup.select('#tab-panel-details a[href*="/films/language/"]')
+    )
+    return FilmDetails(
+        runtime_minutes=runtime_minutes,
+        languages=", ".join(name for name in languages if name) or None,
+    )
 
 
 def parse_film_page(html: str) -> tuple[str | None, int | None, list[str]]:

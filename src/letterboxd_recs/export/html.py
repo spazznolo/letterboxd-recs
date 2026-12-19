@@ -22,6 +22,12 @@ class ExportFilm:
     previous_rank: int | None = None
     rank_change: int | None = None
     weekly_pick: bool = False
+    streaming: tuple[str, ...] | None = None
+    rentals: tuple[str, ...] | None = None
+    runtime_minutes: int | None = None
+    languages: str | None = None
+    showtimes_url: str | None = None
+    showtimes_until: str | None = None
 
 
 def render_recs_html(
@@ -36,7 +42,7 @@ def render_recs_html(
         "providers": provider_columns,
         "films": [film.__dict__ for film in films],
     }
-    data_json = json.dumps(payload, ensure_ascii=True)
+    data_json = json.dumps(payload, ensure_ascii=True).replace("<", "\\u003c")
     html = _HTML_TEMPLATE.replace("/*__DATA__*/", data_json)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(html, encoding="utf-8")
@@ -66,7 +72,7 @@ def load_previous_rankings(out_path: Path) -> dict[tuple[str, str], int]:
         key = film_identity_key(film)
         if key is None or key in rankings:
             continue
-        rankings[key] = idx
+        rankings[key] = film.get("current_rank") or idx
     return rankings
 
 
@@ -140,7 +146,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
       .row,
       .controls-row {
         display: grid;
-        grid-template-columns: 62px 90px 70px 1.6fr 86px 1.6fr 130px;
+        grid-template-columns: 48px 76px 60px minmax(120px, 1.6fr) 64px 84px minmax(85px, 1fr) minmax(85px, 1fr) minmax(125px, 1.4fr);
         gap: 12px;
         align-items: center;
         padding: 10px 4px;
@@ -254,10 +260,10 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
         color: var(--muted);
       }
 
-      @media (max-width: 900px) {
+      @media (max-width: 1100px) {
         .row,
         .controls-row {
-          grid-template-columns: 52px 82px 64px 1.4fr 76px 1.2fr 90px;
+          grid-template-columns: 42px 66px 52px minmax(100px, 1.4fr) 52px 70px minmax(62px, 1fr) minmax(62px, 1fr) minmax(90px, 1.2fr);
           font-size: 13px;
         }
         .controls-row input[type="number"] {
@@ -265,7 +271,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
         }
       }
 
-      @media (max-width: 700px) {
+      @media (max-width: 900px) {
         .row,
         .controls-row {
           grid-template-columns: 1fr;
@@ -290,8 +296,10 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
           <span>Score</span>
           <span>Provider <select id="provider"></select></span>
           <span>Min Year <input id="minYear" type="number" placeholder="min" /></span>
+          <span>Runtime <input id="maxRuntime" type="number" min="1" placeholder="max min" /></span>
+          <span>Language <select id="language"></select></span>
           <span>Genre <select id="genre"></select></span>
-          <span>Stream <label class="toggle"><input id="streamOnly" type="checkbox" /> Only</label></span>
+          <span>Available <select id="availability"><option value="">Any</option><option value="stream">Stream</option><option value="rent">Rent</option><option value="theatre">Theatres</option></select></span>
         </div>
         <div id="rows"></div>
       </div>
@@ -316,12 +324,14 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
         const providerSelect = document.getElementById("provider");
         const genreSelect = document.getElementById("genre");
         const minYearInput = document.getElementById("minYear");
-        const streamOnlyInput = document.getElementById("streamOnly");
+        const availabilitySelect = document.getElementById("availability");
+        const maxRuntimeInput = document.getElementById("maxRuntime");
+        const languageSelect = document.getElementById("language");
         const sortRankButton = document.getElementById("sort-rank");
         const sortMovementButton = document.getElementById("sort-movement");
         const rows = document.getElementById("rows");
 
-        if (!providerSelect || !genreSelect || !minYearInput || !streamOnlyInput || !sortRankButton || !sortMovementButton || !rows) return;
+        if (!providerSelect || !genreSelect || !minYearInput || !availabilitySelect || !sortRankButton || !sortMovementButton || !rows) return;
 
         let sortKey = "rank";
         let sortDirection = "asc";
@@ -342,6 +352,12 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
         data.providers.forEach((p) => addOption(providerSelect, p, p.replace(/_/g, " ")));
         addOption(genreSelect, "", "All");
         [...allGenres].sort().forEach((g) => addOption(genreSelect, g, g));
+        const languages = film => (film.languages || "").split(",").map(name => name.trim()).filter(Boolean);
+        addOption(languageSelect, "", "All");
+        [...new Set(data.films.flatMap(languages))].sort().forEach(name => addOption(languageSelect, name, name));
+        const today = new Intl.DateTimeFormat("sv-SE", {timeZone: "America/Vancouver"}).format(new Date());
+        const showtimes = film => film.showtimes_until >= today && (film.showtimes_url || "").startsWith("https://www.cinemaclock.com/vancouver-bc/movie-times/");
+        const escapeHtml = value => String(value ?? "").replace(/[&<>"']/g, char => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[char]);
 
         const formatMovement = (rankChange, previousRank) => {
           if (previousRank === null || previousRank === undefined) {
@@ -388,13 +404,22 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
           const provider = providerSelect.value;
           const genre = genreSelect.value;
           const minYear = parseInt(minYearInput.value, 10);
-          const streamOnly = streamOnlyInput.checked;
+          const method = availabilitySelect.value;
+          const maxRuntime = parseInt(maxRuntimeInput.value, 10);
+          const language = languageSelect.value;
 
           const filtered = data.films.filter((film) => {
-            if (provider && !film.providers[provider]) return false;
+            const streaming = film.streaming || [], rentals = film.rentals || [];
+            if (!streaming.length && !rentals.length && !showtimes(film)) return false;
+            if (method === "stream" && !streaming.length) return false;
+            if (method === "rent" && !rentals.length) return false;
+            if (method === "theatre" && !showtimes(film)) return false;
+            const providers = method === "stream" ? streaming : method === "rent" ? rentals : [...streaming, ...rentals];
+            if (provider && !providers.includes(provider)) return false;
             if (genre && !(film.genres || []).includes(genre)) return false;
             if (!isNaN(minYear) && film.year && film.year < minYear) return false;
-            if (streamOnly && !film.stream) return false;
+            if (Number.isFinite(maxRuntime) && (!film.runtime_minutes || film.runtime_minutes > maxRuntime)) return false;
+            if (language && !languages(film).includes(language)) return false;
             return true;
           });
 
@@ -427,7 +452,11 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
               row.title = "Weekly pick. Social score and ratings by genre select the rotating picks.";
             }
             const genres = (film.genres || []).join(", ") || "Unknown";
-            const availability = film.stream ? "stream" : "rent";
+            const providerText = names => escapeHtml(names.map(name => name.replaceAll("_", " ")).join(", "));
+            const availability = [];
+            if ((film.streaming || []).length) availability.push(`Stream · ${providerText(film.streaming)}`);
+            if ((film.rentals || []).length) availability.push(`Rent · ${providerText(film.rentals)}`);
+            if (showtimes(film)) availability.push(`<a href="${escapeHtml(film.showtimes_url)}" target="_blank" rel="noopener noreferrer">Vancouver showtimes</a>`);
             const rawScore = Number.isFinite(Number(film.score_scaled))
               ? Number(film.score_scaled)
               : Number(film.score);
@@ -436,16 +465,18 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
               ? Number(film.current_rank)
               : idx + 1;
             const titleHtml = film.letterboxd_url
-              ? `<a class="title title-link" href="${film.letterboxd_url}" target="_blank" rel="noopener noreferrer">${film.title}</a>`
-              : `<span class="title">${film.title}</span>`;
+              ? `<a class="title title-link" href="${escapeHtml(film.letterboxd_url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(film.title)}</a>`
+              : `<span class="title">${escapeHtml(film.title)}</span>`;
             row.innerHTML = `
               <span>${displayRank}</span>
               <span>${formatMovement(film.rank_change, film.previous_rank)}</span>
               <span>${displayScore.toFixed(2)}</span>
               ${titleHtml}
               <span>${film.year || "-"}</span>
-              <span class="genres">${genres}</span>
-              <span class="availability"><strong>${availability}</strong></span>
+              <span>${film.runtime_minutes ? `${film.runtime_minutes} min` : "—"}</span>
+              <span>${escapeHtml(film.languages || "—")}</span>
+              <span class="genres">${escapeHtml(genres)}</span>
+              <span class="availability">${availability.join("<br>")}</span>
             `;
             rows.appendChild(row);
           });
@@ -454,7 +485,9 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
         providerSelect.addEventListener("change", render);
         genreSelect.addEventListener("change", render);
         minYearInput.addEventListener("input", render);
-        streamOnlyInput.addEventListener("change", render);
+        availabilitySelect.addEventListener("change", render);
+        maxRuntimeInput.addEventListener("input", render);
+        languageSelect.addEventListener("change", render);
         sortRankButton.addEventListener("click", () => {
           if (sortKey === "rank") {
             sortDirection = sortDirection === "asc" ? "desc" : "asc";

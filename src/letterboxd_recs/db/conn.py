@@ -16,6 +16,13 @@ def ensure_db(path: str) -> None:
         conn.executescript(schema_path.read_text(encoding="utf-8"))
         _migrate_users(conn)
         _migrate_availability(conn)
+        film_columns = {row[1] for row in conn.execute("PRAGMA table_info(films)")}
+        for name, col_type in {
+            "runtime_minutes": "INTEGER",
+            "languages": "TEXT",
+        }.items():
+            if name not in film_columns:
+                conn.execute(f"ALTER TABLE films ADD COLUMN {name} {col_type}")
 
     if created:
         LOG.info("Created database at %s", db_path)
@@ -64,3 +71,6 @@ def _migrate_availability(conn: sqlite3.Connection) -> None:
             conn.execute(
                 f"ALTER TABLE film_availability_flags ADD COLUMN {col} BOOLEAN NOT NULL DEFAULT 0"
             )
+    for col in ("streaming_providers", "rental_providers"):
+        if col not in existing:
+            conn.execute(f"ALTER TABLE film_availability_flags ADD COLUMN {col} TEXT")
