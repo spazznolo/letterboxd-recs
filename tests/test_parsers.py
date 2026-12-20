@@ -111,6 +111,7 @@ def test_availability_methods_and_film_details() -> None:
       <h3>Spoken Languages</h3><div>
       <a href="/films/language/french/">French</a>
       <a href="/films/language/english/">English</a></div></div>
+    <a id="tab-genres" href="/film/example/genres/">Genres</a>
     <div id="tab-panel-genres"><h3>Genres</h3>
       <a href="/films/genre/fantasy/">Fantasy</a>
       <a href="/films/genre/animation/">Animation</a>

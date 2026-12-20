@@ -4,6 +4,7 @@ from shutil import copyfile
 from statistics import mean
 from time import perf_counter
 from typing import NamedTuple
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 import math
@@ -59,6 +60,7 @@ from letterboxd_recs.util.cache import FileCache
 
 app = typer.Typer(add_completion=False)
 console = Console()
+DEFAULT_AVAILABILITY_CANDIDATES = 500
 WEEKLY_AVAILABILITY_TTL_DAYS = 8
 WEEKLY_RECENT_RATING_LIMIT = 24
 WEEKLY_FIXED_PICKS = 7
@@ -245,10 +247,22 @@ def _vancouver_showtimes(cfg, *, refresh: bool = False) -> dict[ShowtimeKey, Sho
     return screenings
 
 
+def _availability_html(url: str, user_agent: str) -> str | None:
+    try:
+        html = browser_fetch(url, user_agent=user_agent).content
+    except RuntimeError as exc:
+        console.print(f"[yellow]Availability fetch failed for {url}: {exc}[/yellow]")
+        return None
+    if is_challenge_page(html):
+        console.print(f"[yellow]Availability blocked for {url}[/yellow]")
+        return None
+    return html
+
+
 def _update_top_availability(
     cfg,
     username: str,
-    top_n: int = 100,
+    top_n: int = DEFAULT_AVAILABILITY_CANDIDATES,
     similar_user_limit: int | None = 100,
     *,
     ranked: list[SocialScore] | None = None,
@@ -266,12 +280,17 @@ def _update_top_availability(
         )
     if not top:
         return AvailabilityUpdate(updated=0, skipped_without_slug=0, cached=0)
+    region = cfg.app.region
+    screenings = showtimes or {}
+    cache = FileCache(Path(cfg.app.cache_dir))
     with repo.connect(cfg.database_path) as conn:
         slugs = repo.select_film_slugs(conn, [r.film_id for r in top])
         details = repo.select_film_details(conn, [r.film_id for r in top])
-        fresh = set()
-        if ttl_days is not None:
-            fresh = repo.select_fresh_availability(conn, cfg.app.region, ttl_days)
+        fresh = (
+            repo.select_verified_offers(conn, region, ttl_days)
+            if ttl_days is not None
+            else {}
+        )
         updated = 0
         skipped = 0
         cached = 0
@@ -281,62 +300,94 @@ def _update_top_availability(
                 skipped += 1
                 continue
             detail = details.get(item.film_id)
-            if (
-                item.film_id in fresh
-                and detail
+            has_details = bool(
+                detail
                 and detail["runtime_minutes"]
                 and detail["original_language"]
                 and detail["genres"]
-            ):
-                cached += 1
-                continue
+            )
+            existing = fresh.get(item.film_id)
+            if existing is not None:
+                has_offer = bool(
+                    json.loads(existing["streaming_providers"])
+                    or json.loads(existing["rental_providers"])
+                )
+                has_screening = showtime_key(item.title, item.year) in screenings
+                if has_details or not (has_offer or has_screening):
+                    cached += 1
+                    continue
+
             url = f"https://letterboxd.com/film/{slug}/"
-            try:
-                html = browser_fetch(url, user_agent=cfg.app.user_agent).content
-            except RuntimeError as exc:
-                console.print(
-                    f"[yellow]Availability fetch failed for {slug}: {exc}[/yellow]"
-                )
-                continue
-            if is_challenge_page(html):
-                console.print(f"[yellow]Availability blocked for {slug}[/yellow]")
-                continue
-            repo.save_film_details(conn, item.film_id, parse_film_details(html))
-            detected_region = availability_region(html)
-            if detected_region and detected_region != cfg.app.region:
-                console.print(
-                    f"[yellow]Availability region mismatch for {slug}: {detected_region}[/yellow]"
-                )
-                continue
-            offers = parse_availability_offers(html, cfg.app.region)
-            csi_url = extract_availability_csi_url(html)
-            if csi_url:
+            entry = cache.entry("availability", f"{quote(slug, safe='')}.url")
+            cached_url = None
+            cached_html = None
+            offers = None
+            if ttl_days is not None and has_details and entry.exists():
                 try:
-                    csi_html = browser_fetch(
-                        csi_url, user_agent=cfg.app.user_agent
-                    ).content
-                except RuntimeError as exc:
+                    cached_url = entry.read_text().strip()
+                except OSError:
+                    pass
+                expected = f"https://letterboxd.com/csi/film/{slug}/availability/"
+                if cached_url and cached_url.startswith(expected):
+                    cached_html = _availability_html(cached_url, cfg.app.user_agent)
+                    if cached_html is None:
+                        continue
+                    cached_offers = parse_availability_offers(cached_html, region)
+                    if "watch-panel" in cached_html and (
+                        cached_offers.flags
+                        or cached_offers.streaming
+                        or cached_offers.rentals
+                    ):
+                        offers = cached_offers
+                    elif "watch-panel" not in cached_html:
+                        cached_html = None
+
+            if offers is None:
+                html = _availability_html(url, cfg.app.user_agent)
+                if html is None:
+                    continue
+                repo.save_film_details(conn, item.film_id, parse_film_details(html))
+                detected_region = availability_region(html)
+                if detected_region and detected_region != region:
                     console.print(
-                        f"[yellow]Availability fetch failed for {slug}: {exc}[/yellow]"
+                        f"[yellow]Availability region mismatch for {slug}: {detected_region}[/yellow]"
                     )
                     continue
-                if is_challenge_page(csi_html):
-                    console.print(f"[yellow]Availability blocked for {slug}[/yellow]")
-                    continue
-                csi_offers = parse_availability_offers(csi_html, cfg.app.region)
-                for key, val in csi_offers.flags.items():
-                    offers.flags[key] = offers.flags.get(key, False) or val
-                offers.streaming.update(csi_offers.streaming)
-                offers.rentals.update(csi_offers.rentals)
+                offers = parse_availability_offers(html, region)
+                csi_url = extract_availability_csi_url(html)
+                if csi_url:
+                    csi_html = cached_html if csi_url == cached_url else None
+                    if csi_html is None:
+                        csi_html = _availability_html(csi_url, cfg.app.user_agent)
+                    if csi_html is None:
+                        continue
+                    csi_offers = parse_availability_offers(csi_html, region)
+                    if (
+                        detected_region == region
+                        and "watch-panel" in csi_html
+                        and offers.streaming <= csi_offers.streaming
+                        and offers.rentals <= csi_offers.rentals
+                    ):
+                        entry.write_text(csi_url)
+                    elif entry.exists():
+                        entry.path.unlink(missing_ok=True)
+                    for key, val in csi_offers.flags.items():
+                        offers.flags[key] = offers.flags.get(key, False) or val
+                    offers.streaming.update(csi_offers.streaming)
+                    offers.rentals.update(csi_offers.rentals)
+                elif entry.exists():
+                    entry.path.unlink(missing_ok=True)
+
             repo.upsert_film_availability_flags(
                 conn,
                 item.film_id,
-                cfg.app.region,
+                region,
                 offers.flags,
                 has_stream=bool(offers.streaming),
                 streaming=offers.streaming,
                 rentals=offers.rentals,
             )
+            conn.commit()
             updated += 1
         conn.commit()
     return AvailabilityUpdate(updated=updated, skipped_without_slug=skipped, cached=cached)
@@ -498,7 +549,7 @@ def refresh() -> None:
 @app.command()
 def update_availability(
     username: str = "spazznolo",
-    top_n: int = 100,
+    top_n: int = DEFAULT_AVAILABILITY_CANDIDATES,
     similar_users: int | None = 100,
 ) -> None:
     """Scrape where-to-watch providers for the top-N recommended films."""
@@ -521,7 +572,7 @@ def update_availability(
 @app.command()
 def weekly(
     username: str = "spazznolo",
-    top_n: int = 100,
+    top_n: int = DEFAULT_AVAILABILITY_CANDIDATES,
     new_users: int = 20,
     similar_users: int = 100,
     out: str = "docs/index.html",

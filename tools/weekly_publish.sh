@@ -5,7 +5,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
 USERNAME="${1:-spazznolo}"
-TOP_N="${2:-100}"
+TOP_N="${2:-500}"
 BRANCH="${3:-main}"
 SIMILAR_USERS="${4:-100}"
 NEW_USERS="${5:-20}"

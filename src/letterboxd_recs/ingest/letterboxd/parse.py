@@ -364,7 +364,7 @@ def _normalize_title_year(title: str | None, year: int | None) -> tuple[str | No
 
 def parse_genres_page(html: str | BeautifulSoup) -> list[str]:
     soup = BeautifulSoup(html, "lxml") if isinstance(html, str) else html
-    tab = soup.select_one("#tab-panel-genres, #tab-genres")
+    tab = soup.select_one("#tab-panel-genres") or soup.select_one("#tab-genres")
     candidates = (
         tab.select('a[href*="/films/genre/"]')
         if tab is not None

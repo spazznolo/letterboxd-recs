@@ -82,6 +82,63 @@ def test_vancouver_showtimes_combines_sources_and_reuses_cache(
     assert cli._vancouver_showtimes(cfg, refresh=True) == screenings
 
 
+def test_expired_availability_reuses_verified_source_and_full_refresh(
+    tmp_path, monkeypatch
+) -> None:
+    db_path = str(tmp_path / "test.sqlite")
+    cfg = SimpleNamespace(
+        database_path=db_path,
+        app=SimpleNamespace(region="CA", cache_dir=str(tmp_path), user_agent="test"),
+    )
+    ensure_db(db_path)
+    with repo.connect(db_path) as conn:
+        repo.upsert_film_metadata(conn, "candidate", "Candidate", 2020, "Drama")
+        film_id = conn.execute(
+            "SELECT id FROM films WHERE letterboxd_id = 'candidate'"
+        ).fetchone()[0]
+    ranked = [SocialScore(film_id, "Candidate", 2020, "Drama", 1.0)]
+    url = "https://letterboxd.com/film/candidate/"
+    csi_url = "https://letterboxd.com/csi/film/candidate/availability/?esiAllowCountry=true"
+    film_html = """<script>geolocation.country = 'CA';</script>
+        <p class="text-footer">100 mins</p>
+        <div id="tab-panel-details"><h3>Language</h3><div><a href="/films/language/english/">English</a></div></div>
+        <a id="tab-genres">Genres</a><div id="tab-panel-genres"><a href="/films/genre/drama/">Drama</a></div>
+        <div data-src="/csi/film/candidate/availability/?esiAllowCountry=true"></div>"""
+    offer_html = """<section class="watch-panel"><p class="service" id="source-netflix"><a class="label"><span class="locale">CA</span></a><span class="options"><a class="-stream">Stream</a></span></p></section>"""
+    fetched_urls = []
+
+    def fetch(request_url, user_agent):
+        fetched_urls.append(request_url)
+        return SimpleNamespace(content=film_html if request_url == url else offer_html)
+
+    monkeypatch.setattr(cli, "browser_fetch", fetch)
+    first = cli._update_top_availability(cfg, "root", ranked=ranked, ttl_days=8)
+    assert first.updated == 1
+    assert fetched_urls == [url, csi_url]
+    fetched_urls.clear()
+    warm = cli._update_top_availability(cfg, "root", ranked=ranked, ttl_days=8)
+    assert warm.cached == 1 and fetched_urls == []
+
+    with repo.connect(db_path) as conn:
+        conn.execute("UPDATE film_availability_flags SET last_updated = '2000-01-01'")
+    second = cli._update_top_availability(cfg, "root", ranked=ranked, ttl_days=8)
+    assert second.updated == 1
+    assert fetched_urls == [csi_url]
+    with repo.connect(db_path) as conn:
+        assert repo.select_verified_offers(conn, "CA", 8)[film_id]["streaming_providers"] == '["netflix"]'
+        assert repo.select_film_details(conn, [film_id])[film_id]["original_language"] == "English"
+        conn.execute("UPDATE film_availability_flags SET last_updated = '2000-01-01'")
+    fetched_urls.clear()
+    offer_html = '<section class="watch-panel"></section>'
+    cli._update_top_availability(cfg, "root", ranked=ranked, ttl_days=8)
+    assert fetched_urls == [csi_url, url]
+    with repo.connect(db_path) as conn:
+        assert repo.select_verified_offers(conn, "CA", 8)[film_id]["streaming_providers"] == "[]"
+    fetched_urls.clear()
+    cli._update_top_availability(cfg, "root", ranked=ranked, ttl_days=None)
+    assert fetched_urls == [url, csi_url]
+
+
 def test_refresh_similarity_pool_uses_shallow_ingest_and_skips_failures(
     tmp_path, monkeypatch
 ) -> None:
